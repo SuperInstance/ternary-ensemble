@@ -27,8 +27,8 @@ use crate::{TernaryLabel, TernarySample, WeakAgent};
 /// A simple meta-learner that learns weights for combining base agent outputs.
 #[derive(Debug, Clone)]
 pub struct StackingCombiner {
-    /// Meta-weights: [n_agents x 3] — weight of each agent for each class.
-    /// Stored flat: agent i, class j => meta_weights[i * 3 + j]
+    /// Meta-weights: [n_agents x 3 x 3] — for agent `i` predicting `p`, the
+    /// weight toward class `c` is `meta_weights[(i * 3 + p) * 3 + c]`.
     pub meta_weights: Vec<f64>,
     /// Meta-bias terms for each class.
     pub meta_bias: Vec<f64>,
@@ -78,49 +78,33 @@ impl StackingCombiner {
         let n_classes = 3usize;
 
         // Initialize meta-weights
-        self.meta_weights = vec![0.01; n_agents * n_classes];
+        self.meta_weights = vec![0.01; n_agents * n_classes * n_classes];
         self.meta_bias = vec![0.0; n_classes];
-
-        // Generate base agent predictions as meta-features (one-hot encoded)
-        let meta_features: Vec<[f64; 3]> = agents
-            .iter()
-            .map(|agent| {
-                // For each agent, compute per-class score based on predictions over all samples
-                let mut scores = [0.0f64; 3];
-                for sample in samples {
-                    let pred = agent.predict(sample);
-                    scores[pred as usize] += 1.0;
-                }
-                let total: f64 = scores.iter().sum();
-                if total > 0.0 {
-                    for s in &mut scores {
-                        *s /= total;
-                    }
-                }
-                scores
-            })
-            .collect();
 
         // Train with simple gradient descent on cross-entropy-like loss
         for _epoch in 0..self.epochs {
-            let mut grad_weights = vec![0.0f64; n_agents * n_classes];
+            let mut grad_weights = vec![0.0f64; n_agents * n_classes * n_classes];
             let mut grad_bias = [0.0f64; 3];
 
             for sample in samples {
                 // Compute meta-learner prediction for this sample
-                let (logits, predicted) = self.compute_meta_logits(agents, sample, &meta_features);
+                let (logits, predicted) = self.compute_meta_logits(agents, sample);
 
                 if predicted != sample.label {
                     // Update: increase weight for correct class, decrease for predicted
-                    for (a_idx, mf) in meta_features.iter().enumerate() {
+                    for (a_idx, agent) in agents.iter().enumerate() {
+                        // The only non-zero input from this agent is its own
+                        // prediction for this sample.
+                        let c_in = agent.predict(sample) as usize;
                         for c in 0..n_classes {
                             let target = if c == sample.label as usize {
                                 1.0
                             } else {
                                 -1.0
                             };
-                            grad_weights[a_idx * n_classes + c] +=
-                                self.learning_rate * (logits[c] - target) * mf[c];
+                            // One weight per (agent, predicted class) pair.
+                            grad_weights[(a_idx * n_classes + c_in) * n_classes + c] +=
+                                self.learning_rate * (logits[c] - target);
                         }
                     }
                     for c in 0..n_classes {
@@ -143,7 +127,12 @@ impl StackingCombiner {
             }
         }
 
-        self.fitted = true;
+        // A diverged run has learned nothing usable.
+        self.fitted = self
+            .meta_weights
+            .iter()
+            .chain(&self.meta_bias)
+            .all(|w| w.is_finite());
     }
 
     /// Compute meta-learner logits for a sample.
@@ -151,21 +140,14 @@ impl StackingCombiner {
         &self,
         agents: &[WeakAgent],
         sample: &TernarySample,
-        _meta_features: &[[f64; 3]],
     ) -> ([f64; 3], TernaryLabel) {
         let mut logits = [0.0f64; 3];
 
         for (a_idx, agent) in agents.iter().enumerate() {
-            let pred = agent.predict(sample);
+            let pred = agent.predict(sample) as usize;
             for (c, logit_c) in logits.iter_mut().enumerate() {
-                let w_idx = a_idx * 3 + c;
-                let w = if w_idx < self.meta_weights.len() {
-                    self.meta_weights[w_idx]
-                } else {
-                    0.0
-                };
-                // One-hot contribution from agent prediction
-                *logit_c += w * if c == pred as usize { 1.0 } else { 0.0 };
+                let w_idx = (a_idx * 3 + pred) * 3 + c;
+                *logit_c += self.meta_weights.get(w_idx).copied().unwrap_or(0.0);
             }
         }
 
@@ -211,8 +193,7 @@ impl StackingCombiner {
                 .unwrap_or(0);
         }
 
-        let meta_features: Vec<[f64; 3]> = vec![[0.0; 3]; agents.len()];
-        let (_, predicted) = self.compute_meta_logits(agents, sample, &meta_features);
+        let (_, predicted) = self.compute_meta_logits(agents, sample);
         predicted
     }
 }

@@ -106,32 +106,21 @@ impl VotingCombiner {
     }
 
     fn ranked_vote(&self, agents: &[WeakAgent], sample: &TernarySample) -> TernaryLabel {
-        // Borda count: each agent assigns rank 0 (best) to 2 (worst) for each class.
-        // Rank is determined by confidence-based ordering.
-        let mut borda_scores = [0.0f64; 3];
+        // Borda count: each agent ranks its own predicted class first (0 points),
+        // then the others by how far its score is from their region.
+        let mut borda_scores = [0usize; 3];
 
         for agent in agents {
-            let mut confidences: Vec<(TernaryLabel, f64)> = Vec::with_capacity(3);
-            // Compute a simple confidence per class based on the agent's score
-            for label in 0u8..=2 {
-                let fake = TernarySample::new(sample.features.clone(), label);
-                let (_, conf) = agent.predict_with_confidence(&fake);
-                confidences.push((label, conf));
-            }
-            // Sort by confidence descending; highest confidence gets rank 0
-            confidences.sort_by(|a, b| b.1.total_cmp(&a.1));
-            for (rank, (label, _)) in confidences.iter().enumerate() {
-                borda_scores[*label as usize] += rank as f64;
+            for (rank, label) in agent.ranking(sample).into_iter().enumerate() {
+                borda_scores[label as usize] += rank;
             }
         }
 
-        // Lowest Borda score wins. Reverse-iterate so ties resolve to the
-        // lowest class index (min_by returns the last min element).
+        // Lowest Borda score wins; `min_by_key` keeps the lowest class on ties.
         borda_scores
             .iter()
             .enumerate()
-            .rev()
-            .min_by(|(_, a), (_, b)| a.total_cmp(b))
+            .min_by_key(|(_, &points)| points)
             .map(|(i, _)| i as TernaryLabel)
             .unwrap_or(0)
     }
