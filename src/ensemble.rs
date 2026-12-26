@@ -41,6 +41,17 @@ impl Ensemble {
         }
     }
 
+    /// Like [`Self::predict`], but `None` when the answer would not mean
+    /// anything: a feature count that differs from an agent's weight count, or a
+    /// feature or score that is not finite. `predict` itself ignores extra
+    /// values and reads a NaN score as class 2.
+    pub fn try_predict(&self, sample: &TernarySample) -> Option<TernaryLabel> {
+        self.agents
+            .iter()
+            .all(|a| a.can_score(sample))
+            .then(|| self.predict(sample))
+    }
+
     /// Predict for multiple samples.
     pub fn predict_batch(&self, samples: &[TernarySample]) -> Vec<TernaryLabel> {
         samples.iter().map(|s| self.predict(s)).collect()

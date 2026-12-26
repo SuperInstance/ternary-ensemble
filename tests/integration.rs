@@ -671,3 +671,118 @@ fn test_evaluator_compare() {
         assert!((*ens_acc >= 0.0) && (*ens_acc <= 1.0));
     }
 }
+
+// ---- Regression tests against simple independent definitions ----
+
+fn rng(seed: u64) -> impl FnMut(u64) -> u64 {
+    let mut s = seed;
+    move |n| {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        s % n
+    }
+}
+
+#[test]
+fn test_ranked_vote_matches_borda_by_hand() {
+    let mut r = rng(5);
+    let ranked = VotingCombiner::new(VotingStrategy::Ranked);
+    let mut seen = [false; 3];
+    for _ in 0..500 {
+        let biases: Vec<f64> = (0..5).map(|_| r(2001) as f64 / 1000.0 - 1.0).collect();
+        let agents: Vec<WeakAgent> = biases
+            .iter()
+            .map(|&b| WeakAgent::new(0, vec![], b, 0.4, 0))
+            .collect();
+        let mut points = [0usize; 3];
+        for &b in &biases {
+            // Preference order for a score, written out by region.
+            let order = if b < -0.3 {
+                [0, 1, 2]
+            } else if b >= 0.3 {
+                [2, 1, 0]
+            } else if b < 0.0 {
+                [1, 0, 2]
+            } else {
+                [1, 2, 0]
+            };
+            for (rank, class) in order.iter().enumerate() {
+                points[*class] += rank;
+            }
+        }
+        let best = *points.iter().min().unwrap();
+        let want = points.iter().position(|&p| p == best).unwrap();
+        let got = ranked.predict(&agents, &TernarySample::new(vec![], 0));
+        assert_eq!(got as usize, want, "{biases:?}");
+        seen[want] = true;
+    }
+    assert_eq!(seen, [true; 3]);
+}
+
+#[test]
+fn test_with_accuracy_uses_the_whole_range_and_the_seed() {
+    let weights: Vec<f64> = (0..200)
+        .flat_map(|seed| WeakAgent::with_accuracy(0, 4, 0.4, seed).weights)
+        .collect();
+    assert!(weights.iter().all(|w| (-1.0..1.0).contains(w)));
+    assert!(weights.iter().any(|&w| w > 0.5) && weights.iter().any(|&w| w < -0.5));
+    // With no features the prediction is the bias alone, so it must vary by seed.
+    let probe = TernarySample::new(vec![], 0);
+    let labels: std::collections::HashSet<u8> = (0..200)
+        .map(|seed| WeakAgent::with_accuracy(0, 0, 0.4, seed).predict(&probe))
+        .collect();
+    assert!(labels.len() > 1);
+}
+
+#[test]
+fn test_stacking_learns_any_relabelling_of_one_agent() {
+    // One agent reads the feature; the true labels are a permutation of its
+    // predictions, so a meta-learner can reach every sample.
+    let agent = WeakAgent::new(0, vec![1.0], 0.0, 0.4, 0);
+    let mut r = rng(9);
+    for perm in [
+        [0, 1, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [0, 2, 1],
+        [2, 1, 0],
+        [1, 0, 2],
+    ] {
+        let samples: Vec<TernarySample> = (0..30)
+            .map(|_| {
+                let class = r(3) as usize;
+                TernarySample::new(vec![class as f64 - 1.0], perm[class])
+            })
+            .collect();
+        let mut stacking = StackingCombiner::new(0.1, 500);
+        stacking.fit(std::slice::from_ref(&agent), &samples);
+        for s in &samples {
+            assert_eq!(
+                stacking.predict(std::slice::from_ref(&agent), s),
+                s.label,
+                "{perm:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_try_predict_refuses_unusable_input() {
+    let ensemble = Ensemble::new(
+        make_agents(3),
+        CombineStrategy::Voting(VotingCombiner::new(VotingStrategy::Majority)),
+    );
+    for bad in [vec![f64::NAN, 0.0], vec![f64::INFINITY, 0.0], vec![1.0]] {
+        assert_eq!(ensemble.try_predict(&TernarySample::new(bad, 0)), None);
+    }
+    let good = TernarySample::new(vec![0.1, 0.2], 0);
+    assert_eq!(ensemble.try_predict(&good), Some(ensemble.predict(&good)));
+}
+
+#[test]
+fn test_diverged_stacking_is_not_marked_fitted() {
+    let mut stacking = StackingCombiner::new(f64::MAX, 50);
+    stacking.fit(&make_agents(3), &make_dataset());
+    assert!(!stacking.fitted);
+}
